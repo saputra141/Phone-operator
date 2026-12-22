@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">Nova Operator</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_operator">Operator</string>
+    <string name="nav_live">Live</string>
+    <string name="nav_tasks">Tasks</string>
+    <string name="nav_files">Files</string>
+    <string name="nav_automation">Automation</string>
+    <string name="nav_settings">Settings</string>
+    <string name="emergency_stop">EMERGENCY STOP</string>
+    <string name="command_placeholder">Give Nova an instruction or tap mic…</string>
+    <string name="channel_capture_name">Live Screen Vision</string>
+    <string name="channel_capture_desc">Active MediaProjection screen observation session</string>
+    <string name="channel_tasks_name">Autonomous Tasks</string>
+    <string name="channel_tasks_desc">Status updates for scheduled and running AI operator tasks</string>
+    <string name="notif_capture_title">Nova Operator Observing Screen</string>
+    <string name="notif_capture_text">Tap Stop anytime to end live screen capture.</string>
+    <string name="notif_stop_action">Stop</string>
+    <string name="cd_voice_input">Voice command</string>
+    <string name="cd_send_command">Execute command</string>
+    <string name="cd_automation">Open Automation workflows</string>
+    <string name="cd_settings">Open Settings</string>
+    <string name="cd_emergency_stop">Emergency stop all tasks and screen capture</string>
+    <string name="cd_hero_banner">Nova Operator neural vision core visual</string>
+</resources>

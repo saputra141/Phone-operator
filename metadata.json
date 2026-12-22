@@ -1,0 +1,6 @@
+{
+  "name": "Nova Operator",
+  "description": "Autonomous AI smartphone operator powered by Gemini vision, voice control, on-device OCR, and Android automation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

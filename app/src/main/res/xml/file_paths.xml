@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="operator_docs" path="operator_docs/" />
+    <files-path name="edited_photos" path="edited_photos/" />
+    <cache-path name="camera_cache" path="camera_cache/" />
+</paths>

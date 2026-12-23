@@ -771,9 +771,8 @@ class NovaOperatorViewModel(application: Application) : AndroidViewModel(applica
     // ---- Live Screen Vision & ML Kit OCR ----
 
     fun analyzeActiveScreen(userQuestion: String = "") {
-        val frame = screenTelemetry.value.activeBitmap
-        val capturedFrameCount = screenTelemetry.value.frameCount
-        if (frame == null) {
+        val initialFrame = screenTelemetry.value.activeBitmap
+        if (initialFrame == null) {
             _toastEvents.tryEmit("Start Live Capture or load a screenshot first.")
             return
         }
@@ -781,68 +780,159 @@ class NovaOperatorViewModel(application: Application) : AndroidViewModel(applica
             _toastEvents.tryEmit("Cloud AI screen analysis is disabled in Settings.")
             return
         }
-        viewModelScope.launch {
-            _agentState.update { it.copy(isAnalyzingScreen = true, lastError = null) }
-            ScreenCaptureState.setScanningOcr(true)
-            val ocrRes = try {
-                val res = ocrAnalyzer.analyze(frame)
-                ScreenCaptureState.updateOcr(res.elements, res.fullText, capturedFrameCount)
-                res
-            } catch (e: Exception) {
-                ScreenCaptureState.setScanningOcr(false)
-                Log.w(TAG, "OCR failed before Gemini vision", e)
-                null
-            }
-            val elementsSummary = ocrRes?.elements?.take(60)?.joinToString("\n") { el ->
-                "#${el.id} '${el.text}' box=[${el.bounds.left},${el.bounds.top},${el.bounds.right},${el.bounds.bottom}] center=(${el.centerX},${el.centerY}) ${if (el.likelyInteractive) "[BTN]" else ""}"
-            }.orEmpty()
+        if (_agentState.value.isAnalyzingScreen) {
+            _toastEvents.tryEmit("Screen analysis is already running. Please wait for the result.")
+            return
+        }
 
-            when (
-                val aiRes = gemini.analyzeScreen(
-                    bitmap = frame,
+        viewModelScope.launch {
+            var analysisFrame: Bitmap? = null
+            _agentState.update {
+                it.copy(
+                    isAnalyzingScreen = true,
+                    lastError = null,
+                    statusBanner = "Waiting for the screen to settle before careful inspection…"
+                )
+            }
+            try {
+                // Let animations, navigation transitions, and asynchronously loaded UI finish.
+                // Always analyze one immutable bitmap snapshot rather than a changing live frame.
+                delay(1_200L)
+                val latestTelemetry = screenTelemetry.value
+                val sourceFrame = latestTelemetry.activeBitmap ?: initialFrame
+                analysisFrame = sourceFrame.copy(Bitmap.Config.ARGB_8888, false)
+                    ?: throw IllegalStateException("Could not create a stable screenshot snapshot.")
+                val capturedFrameCount = latestTelemetry.frameCount
+
+                _agentState.update {
+                    it.copy(statusBanner = "Reading all visible text and screen elements…")
+                }
+                ScreenCaptureState.setScanningOcr(true)
+                val ocrRes = try {
+                    ocrAnalyzer.analyze(analysisFrame!!)
+                } catch (e: Exception) {
+                    Log.w(TAG, "OCR failed before Gemini vision", e)
+                    null
+                } finally {
+                    ScreenCaptureState.setScanningOcr(false)
+                }
+
+                if (ocrRes != null) {
+                    ScreenCaptureState.updateOcr(
+                        ocrRes.elements,
+                        ocrRes.fullText,
+                        capturedFrameCount
+                    )
+                }
+                val elementsSummary = ocrRes?.elements?.take(100)?.joinToString("\n") { el ->
+                    "#${el.id} '${el.text}' box=[${el.bounds.left},${el.bounds.top},${el.bounds.right},${el.bounds.bottom}] center=(${el.centerX},${el.centerY}) ${if (el.likelyInteractive) "[POSSIBLE CONTROL]" else ""}"
+                }.orEmpty()
+                val language = settings.value.language
+                val inspectionPrompt = buildString {
+                    append("Perform a careful, deliberate visual inspection of this exact Android screenshot. ")
+                    append("Do not rush and do not guess. First identify the app and current screen, then describe the visible layout, ")
+                    append("read important text, identify controls and their approximate positions, and explain the current UI state. ")
+                    append("Use OCR as supporting evidence, but inspect the image itself because OCR can miss icons, labels, dialogs, ")
+                    append("selected states, and visual relationships. Distinguish clearly between observed facts and uncertainty. ")
+                    append("Only suggest an action when its target is clearly visible. If the target is ambiguous, say so and request clarification. ")
+                    if (userQuestion.isNotBlank()) append(" User's question: $userQuestion")
+                }
+
+                _agentState.update {
+                    it.copy(statusBanner = "Gemini inspection pass 1 of 2…")
+                }
+                val firstPass = gemini.analyzeScreen(
+                    bitmap = analysisFrame!!,
                     ocrText = ocrRes?.fullText.orEmpty(),
                     ocrElementsSummary = elementsSummary,
-                    userQuestion = userQuestion,
-                    language = settings.value.language
+                    userQuestion = inspectionPrompt,
+                    language = language
                 )
-            ) {
-                is AiCallResult.Success -> {
-                    val raw = aiRes.data
-                    // Ground target coordinates by snapping to matching OCR element center when available
-                    val labelLower = raw.targetLabel?.trim()?.lowercase().orEmpty()
-                    val matchedEl = if (labelLower.length >= 2) {
-                        ocrRes?.elements?.firstOrNull {
-                            it.text.equals(raw.targetLabel, ignoreCase = true) ||
-                                it.text.lowercase().contains(labelLower)
-                        }
-                    } else null
-                    val finalX = matchedEl?.centerX ?: raw.targetX
-                    val finalY = matchedEl?.centerY ?: raw.targetY
-                    val grounded = raw.copy(targetX = finalX, targetY = finalY)
+                if (firstPass is AiCallResult.Error) {
+                    throw IllegalStateException(firstPass.message)
+                }
+                val firstAnalysis = (firstPass as AiCallResult.Success).data
 
-                    ScreenCaptureState.setTargetCoordinate(finalX, finalY, grounded.targetLabel)
-                    _agentState.update {
-                        it.copy(
-                            isAnalyzingScreen = false,
-                            screenAnalysis = grounded,
-                            usedFallbackModel = aiRes.usedFallback
-                        )
+                // Independent verification pass: ask Gemini to challenge its first interpretation
+                // against the same frozen screenshot and OCR evidence before showing recommendations.
+                _agentState.update {
+                    it.copy(statusBanner = "Cross-checking screen details and action target…")
+                }
+                val verificationPrompt = buildString {
+                    append("This is a verification pass. Re-inspect the screenshot independently and check the first analysis ")
+                    append("for incorrect text, missed controls, wrong screen identification, and unsupported coordinates. ")
+                    append("Correct any mistake; never copy a claim that is not visible in the screenshot. ")
+                    append("If the first analysis is accurate, return the same interpretation. ")
+                    append("First-pass interpretation: ")
+                    append("screen=${firstAnalysis.activeContext}; summary=${firstAnalysis.summary}; ")
+                    append("suggestedAction=${firstAnalysis.suggestedAction}; target=${firstAnalysis.targetLabel}; ")
+                    append("confidence=${firstAnalysis.confidence}.")
+                    if (userQuestion.isNotBlank()) append(" User's question: $userQuestion")
+                }
+                val verification = gemini.analyzeScreen(
+                    bitmap = analysisFrame!!,
+                    ocrText = ocrRes?.fullText.orEmpty(),
+                    ocrElementsSummary = elementsSummary,
+                    userQuestion = verificationPrompt,
+                    language = language
+                )
+                val verifiedAnalysis = when (verification) {
+                    is AiCallResult.Success -> verification.data
+                    is AiCallResult.Error -> {
+                        Log.w(TAG, "Second-pass verification unavailable: ${verification.message}")
+                        firstAnalysis
                     }
-                    repository.logEvent(
-                        0L,
-                        "VISION",
-                        "Analyzed ${grounded.activeContext}",
-                        grounded.summary
+                }
+
+                // Ground target coordinates by matching the verified label to OCR evidence.
+                val labelLower = verifiedAnalysis.targetLabel?.trim()?.lowercase().orEmpty()
+                val matchedEl = if (labelLower.length >= 2) {
+                    ocrRes?.elements?.firstOrNull {
+                        it.text.equals(verifiedAnalysis.targetLabel, ignoreCase = true) ||
+                            it.text.lowercase().contains(labelLower)
+                    }
+                } else null
+                val finalX = matchedEl?.centerX ?: verifiedAnalysis.targetX
+                val finalY = matchedEl?.centerY ?: verifiedAnalysis.targetY
+                val grounded = verifiedAnalysis.copy(targetX = finalX, targetY = finalY)
+
+                ScreenCaptureState.setTargetCoordinate(finalX, finalY, grounded.targetLabel)
+                _agentState.update {
+                    it.copy(
+                        isAnalyzingScreen = false,
+                        screenAnalysis = grounded,
+                        usedFallbackModel = (firstPass as AiCallResult.Success).usedFallback,
+                        statusBanner = if (verification is AiCallResult.Success) {
+                            "Screen inspected and independently cross-checked"
+                        } else {
+                            "Screen inspected; verification pass unavailable"
+                        }
                     )
-                    if (settings.value.speakResponsesTts) {
-                        voiceManager.speak(grounded.summary)
-                    }
                 }
-                is AiCallResult.Error -> {
-                    _agentState.update {
-                        it.copy(isAnalyzingScreen = false, lastError = aiRes.message)
-                    }
+                repository.logEvent(
+                    0L,
+                    "VISION",
+                    "Verified screen inspection: ${grounded.activeContext}",
+                    grounded.summary
+                )
+                if (settings.value.speakResponsesTts) {
+                    voiceManager.speak(grounded.summary)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Careful screen analysis failed", e)
+                _agentState.update {
+                    it.copy(
+                        isAnalyzingScreen = false,
+                        lastError = e.localizedMessage ?: "Screen analysis failed.",
+                        statusBanner = "Screen inspection failed"
+                    )
+                }
+            } finally {
+                analysisFrame?.let { if (!it.isRecycled) it.recycle() }
+                ScreenCaptureState.setScanningOcr(false)
+                _agentState.update { it.copy(isAnalyzingScreen = false) }
             }
         }
     }
